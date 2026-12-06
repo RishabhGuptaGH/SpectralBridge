@@ -1,28 +1,20 @@
-"""Phase 4 - Fusion and the *Bridge* filter.
-
-Fuses the semantic (LSA) and structural (spectral) embeddings into a single
-unit vector per problem, then recommends *bridge* problems: slightly easier
-problems that reuse the exact same algorithmic logic.
-
-    target_rating - bridge_upper <= candidate_unified <= target_rating - bridge_lower
-
-The two halves (semantic / structural) are individually L2-normalized before
-concatenation, so they contribute *equally* to the fused cosine similarity.
-"""
+"""Rank related editions and cross-platform practice from the fused embeddings."""
 from __future__ import annotations
 
 import json
 import os
+from collections import defaultdict
 from dataclasses import dataclass
 
-import joblib
 import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
 from ..config import settings
 from ..models import Problem, difficulty_label
 from .lsa import LSAEncoder
 from .preprocessing import build_corpus, graph_tags, normalize_tags
+from .series import edition
 from .spectral import SpectralEmbedder
 
 
@@ -57,7 +49,7 @@ class Recommender:
             raise ValueError("Need at least 4 rated, tagged problems to train.")
 
         self.problems = problems
-        self.id_to_idx = {p.id: i for i, p in enumerate(problems)}
+        self._index_catalog()
 
         # --- Phase 2: LSA over tag-boosted corpus ---
         corpus = [build_corpus(p.text, p.tags) for p in problems]
@@ -75,6 +67,20 @@ class Recommender:
         self._fitted = True
         return self
 
+    def _index_catalog(self):
+        self.id_to_idx = {p.id: i for i, p in enumerate(self.problems)}
+        self.ratings = np.array([p.rating_unified for p in self.problems])
+        self.platforms = np.array([p.platform for p in self.problems])
+        self.platform_names = np.unique(self.platforms)
+        self.tag_encoder = TfidfVectorizer(analyzer=normalize_tags)
+        self.tag_matrix = self.tag_encoder.fit_transform([p.tags for p in self.problems])
+        self.families = defaultdict(list)
+        for i, problem in enumerate(self.problems):
+            marker = edition(problem)
+            if marker:
+                key, part = marker
+                self.families[key].append((i, part))
+
     # -------------------------------------------------------------- query
     def recommend(self, target: Problem, top_k: int | None = None) -> list[Recommendation]:
         if not self._fitted or self.matrix is None:
@@ -85,13 +91,12 @@ class Recommender:
             target_vec = self.matrix[idx]            # exact precomputed fused vector
         else:
             target_vec = self._vectorize_single(target)  # unseen problem
+        target_tags = self.tag_matrix[idx] if idx is not None else self.tag_encoder.transform([target.tags])
         sims = self.matrix @ target_vec
-
-        if idx is not None:
-            sims[idx] = -np.inf  # never recommend the problem itself
-
-        order = np.argsort(-sims)
-        return self._select_bridges(order, sims, target, top_k or settings.bridge_top_k, idx)
+        if target_tags.nnz:
+            tag_scores = (self.tag_matrix @ target_tags.T).toarray().ravel()
+            sims = 0.75 * sims + 0.25 * tag_scores
+        return self._select_bridges(sims, target, top_k or settings.bridge_top_k, idx)
 
     # ---------------------------------------------------- internal helpers
     def _vectorize_single(self, target: Problem) -> np.ndarray:
@@ -113,130 +118,58 @@ class Recommender:
             fused = fused / norm
         return fused
 
-    def _select_bridges(self, order, sims, target, top_k, skip_idx) -> list[Recommendation]:
-        """Select `top_k` recommendations.
-
-        Two stages:
-          1. Gather a generous *candidate pool* that satisfies the difficulty
-             window (strict → relaxed → rating-band fallback). The pool is built
-             **per-platform** so that LeetCode candidates (which often have lower
-             fused similarity than Codeforces ones) are never squeezed out by a
-             global similarity cap.
-          2. Pick the final set with **platform diversity**: every result set is
-             guaranteed to contain at least one Codeforces AND one LeetCode
-             problem whenever both are available in the pool.
-        """
-        target_rating = target.rating_unified
+    def _select_bridges(self, sims, target, top_k, skip_idx) -> list[Recommendation]:
+        # Ease affects ranking, while similarity continues to describe the topical match.
+        # Prefer the bridge window, with a steeper penalty for going above the target.
+        gap = target.rating_unified - self.ratings if target.rating_unified is not None else np.zeros_like(self.ratings)
         lower, upper = settings.bridge_lower, settings.bridge_upper
-        PER_PLATFORM = 20
-        platforms = sorted({p.platform for p in self.problems})
+        penalty = np.maximum(lower - gap, 0) / 1000 + np.maximum(gap - upper, 0) / 1800
+        outside = (gap < -150) | (gap > 600)
+        order = np.lexsort((-sims, penalty - sims, outside))
 
-        pool: list[int] = []
-        pool_ids: set[int] = set()
-        reasons: dict[int, str] = {}
+        family = []
+        marker = edition(target)
+        if marker:
+            key, part = marker
+            # Prefer the closest earlier edition, then the closest later one.
+            siblings = [(i, n) for i, n in self.families.get(key, ()) if n != part and i != skip_idx]
+            siblings.sort(key=lambda item: (item[1] > part, abs(item[1] - part), -sims[item[0]]))
+            family = [i for i, _ in siblings]
 
-        def gather(predicate, reason):
-            """For each platform, append up to PER_PLATFORM candidates (best
-            similarity first) matching predicate that aren't already in pool."""
-            for plat in platforms:
-                added = 0
-                for i in order:
-                    if added >= PER_PLATFORM:
-                        break
-                    if i == skip_idx or i in pool_ids:
-                        continue
-                    if self.problems[i].platform != plat:
-                        continue
-                    if predicate(i):
-                        pool.append(i)
-                        pool_ids.add(i)
-                        reasons[i] = reason
-                        added += 1
-
-        def per_platform_count(plat):
-            return sum(1 for i in pool if self.problems[i].platform == plat)
-
-        # 1) strict bridge window: candidate 100..300 points easier.
-        def in_strict(i):
-            r = self.problems[i].rating_unified
-            return r is not None and (target_rating - upper) <= r <= (target_rating - lower)
-        gather(in_strict, "bridge")
-
-        # 2) relaxed window: widen the band in BOTH directions so it also covers
-        #    targets near the rating floor/ceiling (where no easier problem exists).
-        #    IMPORTANT: keep widening until EACH platform has enough candidates —
-        #    LeetCode only exists at 3 discrete ratings (900/1500/2100), so a CF
-        #    target like 1500 needs the window widened past 1450 to reach LC@1500.
-        for expand in (50, 150, 300, 500):
-            if all(per_platform_count(pl) >= PER_PLATFORM for pl in platforms):
+        # Reserve one slot per available platform when k permits. Membership is
+        # chosen from the global ordering so top_k=1 also gets the best candidate.
+        if skip_idx is not None:
+            order = order[order != skip_idx]
+        if family:
+            order = np.concatenate((family, order[~np.isin(order, family)]))
+        positions = set()
+        if top_k >= len(self.platform_names):
+            ranked_platforms = self.platforms[order]
+            for platform in self.platform_names:
+                matches = np.flatnonzero(ranked_platforms == platform)
+                if len(matches):
+                    positions.add(matches[0])
+        for pos in range(min(top_k, len(order))):
+            if len(positions) == top_k:
                 break
-            lo_delta, hi_delta = upper + expand, lower - expand
-            def in_relaxed(i, lo_delta=lo_delta, hi_delta=hi_delta):
-                r = self.problems[i].rating_unified
-                return r is not None and (target_rating - lo_delta) <= r <= (target_rating - hi_delta)
-            gather(in_relaxed, "bridge-relaxed")
+            positions.add(pos)
 
-        # 3) last resort: most-similar problems within a rating neighbourhood.
-        #    Asymmetric band: prefer EASIER problems (the bridge promise), with
-        #    only a small upward slack so we don't suggest a much-harder one.
-        band = 600
-        def in_band(i):
-            r = self.problems[i].rating_unified
-            return r is not None and (target_rating - band) <= r <= (target_rating + 150)
-        gather(in_band, "nearest")
-
-        # absolute fallback (extremely rare): pure similarity, any rating.
-        if len(pool) < top_k * len(platforms):
-            gather(lambda i: self.problems[i].rating_unified is not None, "nearest")
-
-        chosen = self._select_with_diversity(pool, top_k, platforms)
-        # rank the final set by similarity (best match first)
-        chosen.sort(key=lambda i: -sims[i])
-
-        results: list[Recommendation] = []
-        for i in chosen:
+        results = []
+        for i in order[sorted(positions)]:
             p = self.problems[i]
+            if i in family:
+                reason = "same-series"
+            elif target.rating_unified is not None and lower <= gap[i] <= upper:
+                reason = "bridge"
+            else:
+                reason = "nearest" if outside[i] else "bridge-relaxed"
             results.append(Recommendation(
                 id=p.id, platform=p.platform, title=p.title, url=p.url,
                 tags=normalize_tags(p.tags), difficulty=difficulty_label(p.rating_unified),
                 rating_unified=p.rating_unified, similarity=round(float(sims[i]), 4),
-                reason=reasons.get(i, "nearest"),
+                reason=reason,
             ))
         return results
-
-    def _select_with_diversity(self, pool: list[int], top_k: int,
-                               platforms: list[str]) -> list[int]:
-        """Pick `top_k` from a similarity-ordered `pool`, guaranteeing that both
-        platforms are represented whenever possible."""
-        if not pool:
-            return []
-
-        chosen: list[int] = []
-        chosen_set: set[int] = set()
-
-        def add(i):
-            if i in chosen_set:
-                return False
-            chosen.append(i)
-            chosen_set.add(i)
-            return True
-
-        # Guarantee one representative per platform (best similarity first).
-        for plat in platforms:
-            if len(chosen) >= top_k:
-                break
-            for i in pool:
-                if self.problems[i].platform == plat:
-                    add(i)
-                    break
-
-        # Fill remaining slots with the highest-similarity candidates overall.
-        for i in pool:
-            if len(chosen) >= top_k:
-                break
-            add(i)
-
-        return chosen
 
     # ------------------------------------------------------------ search
     def search(self, query: str, limit: int = 10) -> list[Problem]:
@@ -246,7 +179,7 @@ class Recommender:
         scored: list[tuple[float, Problem]] = []
         for p in self.problems:
             hay = (p.title + " " + p.id).lower()
-            score = _fuzzy_score(q, hay)
+            score = 4.0 if q in (p.title.lower(), p.id.lower()) else _fuzzy_score(q, hay)
             if score > 0:
                 scored.append((score, p))
         scored.sort(key=lambda x: -x[0])
@@ -280,7 +213,7 @@ class Recommender:
         with open(os.path.join(d, "problems.json"), encoding="utf-8") as f:
             meta = json.load(f)
         rec.problems = [Problem(**m) for m in meta]
-        rec.id_to_idx = {p.id: i for i, p in enumerate(rec.problems)}
+        rec._index_catalog()
         rec._fitted = True
         return rec
 
@@ -288,9 +221,9 @@ class Recommender:
 def _fuzzy_score(query: str, hay: str) -> float:
     """Tiny relevance score: exact token matches boost the rank."""
     if query in hay:
-        return 2.0
+        return 3.0
     score = 0.0
     for tok in query.split():
         if tok in hay:
             score += 1.0
-    return score
+    return score / len(query.split())

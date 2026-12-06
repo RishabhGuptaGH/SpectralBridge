@@ -112,3 +112,53 @@ def test_floor_target_gets_level_appropriate_bridges(rec):
         assert r.id != target.id                      # never recommend the target
         assert r.rating_unified <= target.rating_unified + 400  # stays level-appropriate
 
+
+
+def test_series_priority_across_ratings_and_artifact_reload(tmp_path):
+    problems = [
+        _mk("lc:river", "leetcode", "River Paths", ["graph"], 900),
+        _mk("lc:river-ii", "leetcode", "River Paths II - With Tolls", ["dp"], 2100),
+        _mk("lc:river-iii", "leetcode", "River Paths (Part 3)", ["dp"], 1500),
+        _mk("cf:12/A", "codeforces", "River Paths", ["dp"], 1400),
+        _mk("lc:other", "leetcode", "River Paths Through Cities", ["dp"], 1400),
+    ]
+    fitted = Recommender().fit(problems)
+    fitted.save(tmp_path)
+    for model in (fitted, Recommender.load(tmp_path)):
+        results = model.recommend(problems[2], 3)
+        assert [r.id for r in results] == ["lc:river-ii", "lc:river", "cf:12/A"]
+        assert [r.reason for r in results[:2]] == ["same-series"] * 2
+        assert model.recommend(problems[0], 1)[0].id == "lc:river-ii"
+        unseen = _mk("lc:river-iv", "leetcode", "River Paths IV", ["graph"], 2100)
+        assert model.recommend(unseen, 1)[0].id == "lc:river-iii"
+
+
+def test_edition_keys_require_corroborating_titles_and_contest():
+    from app.ml.series import edition
+
+    def marker(pid, title):
+        platform = "codeforces" if pid.startswith("cf:") else "leetcode"
+        return edition(_mk(pid, platform, title, ["graph"], 1400))
+
+    key, part = marker("cf:12/D1", "River Paths (Easy Version)")
+    assert part == 1
+    assert marker("cf:12/D2", "River Paths (Hard Version)") == (key, 2)
+    for pid, title in [("cf:13/D2", "River Paths"), ("cf:12/E2", "River Paths"),
+                       ("cf:12/D2", "River Flow"), ("lc:river", "River Paths")]:
+        assert marker(pid, title)[0] != key
+    assert marker("lc:r1", "River Paths 1")[0] == marker("lc:r2", "River Paths 2")[0]
+    assert marker("lc:p2", "Power of 2")[0] != marker("lc:p3", "Power of 3")[0]
+
+
+def test_dataset_sampling_keeps_linked_codeforces_editions():
+    from scripts.build_dataset import sample_balanced_codeforces
+
+    problems = [
+        _mk("cf:12/D1", "codeforces", "River Paths (Easy)", ["dfs"], 1200),
+        _mk("cf:12/D2", "codeforces", "River Paths (Hard)", ["dp"], 2100),
+        _mk("cf:17/A", "codeforces", "Different", ["sorting"], 2100),
+    ]
+    for seed in range(5):
+        selected = sample_balanced_codeforces(problems, per_bucket=1, seed=seed)
+        assert {"cf:12/D1", "cf:12/D2"} <= {p.id for p in selected}
+        assert len(selected) == len({p.id for p in selected})

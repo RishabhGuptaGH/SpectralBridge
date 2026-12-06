@@ -9,23 +9,9 @@
 
 > Try it live: **<https://spectralbridge.onrender.com>**
 
-A statistical machine-learning engine that bridges **Codeforces** and **LeetCode** by
-projecting problems into a unified geometric space using **Latent Semantic Analysis (LSA)**
-and **Spectral Graph Theory**, then recommending *slightly-easier* problems that reuse the
-**exact same algorithmic logic**.
+Paste a Codeforces or LeetCode problem link to find related editions and practice problems with similar algorithmic techniques. The finder favors earlier parts and slightly easier practice and shows the rating difference for each result.
 
-Paste a problem you're stuck on → get 3 "bridge" problems 100–300 rating points easier that
-train the same concept. Built as a portfolio-grade, full-stack, hostable application.
-
-<!-- Add screenshots here once captured (see the checklist in CONTRIBUTING.md / the repo-prep notes) -->
-<!-- <p align="center"><img src="./assets/hero.png" width="700" alt="SpectralBridge hero"></p> -->
-
----
-
-## Screenshots
-
-> Add `assets/hero.png`, `assets/results.png`, and an `assets/demo.gif` of the live app,
-> then uncomment the block above. Visuals are what make a CV repo stand out.
+![The SpectralBridge finder and problem library](assets/problem-finder.webp)
 
 ---
 
@@ -35,17 +21,10 @@ Given a Codeforces or LeetCode URL, SpectralBridge:
 
 1. Looks the problem up in a unified, rating-normalized corpus (**9,100 real problems**).
 2. Computes its position in a **fused embedding** (semantic + structural).
-3. Ranks every other problem by cosine similarity.
-4. Applies a **difficulty mask** and returns the top 3 problems that are easier but
-   algorithmically equivalent — **guaranteed to include at least one from each platform**.
+3. Combines embedding cosine similarity (75%) with IDF-weighted canonical tag similarity (25%).
+4. Prioritizes matching title editions, then balances topical relevance and distance from the preferred difficulty window. With three slots it includes both platforms whenever available.
 
-Example — `https://codeforces.com/contest/580/problem/C` (Kefa and Park, DFS + Trees):
-
-| Bridge | Platform | Rating | Match |
-| --- | --- | --- | --- |
-| Send the Fool Further! (easy) | Codeforces | 1400 | Near-identical logic |
-| Count Nodes With the Highest Score | LeetCode | 1500 | Same-level practice |
-| Reposts | Codeforces | 1200 | Strong match |
+Run `python -m scripts.evaluate_ranking` from `backend/` to evaluate the bundled artifacts. The benchmark measures series hit rate and recall at three on 44 queries from 16 labeled families. A separate seeded sample of 240 queries measures shared specific tags, platform coverage, and rating direction.
 
 ---
 
@@ -56,21 +35,18 @@ Example — `https://codeforces.com/contest/580/problem/C` (Kefa and Park, DFS +
 | 1 · Corpus | Tag-canonicalized, rating-normalized scrape | `httpx` |
 | 2 · Semantics | TF-IDF → TruncatedSVD (LSA), 150 dims | `scikit-learn` |
 | 3 · Structure | IDF-weighted tag graph → Laplacian `L = D − A` → eigenmaps | `scipy.sparse` |
-| 4 · Fusion | Concatenate + L2-normalize, cosine rank, bridge filter | `numpy` |
+| 4 · Fusion | Fused cosine, weighted tag overlap, edition and difficulty ranking | `numpy` |
 
 ```
 X ≈ U_k Σ_k V_kᵀ                 (LSA / semantic vectors)
 L = D − A ,  f = eigvec(λ_min)   (spectral / structural vectors)
-target − 300 ≤ R_candidate ≤ target − 100   (the bridge constraint)
+target − 300 ≤ R_candidate ≤ target − 100   (preferred practice window)
 ```
 
 The two embedding halves are individually L2-normalized before concatenation, so **semantic**
-and **structural** signals contribute *equally* to the final cosine similarity.
+and **structural** signals contribute *equally* to the embedding cosine similarity.
 
-**Cross-platform guarantee.** Because LeetCode problems only exist at three discrete ratings
-(900/1500/2100), the candidate pool is gathered **per-platform** and the final 3 picks are
-selected with a diversity rule that always includes at least one Codeforces AND one LeetCode
-problem (whenever both exist), while still preferring easier, high-similarity matches.
+**Edition matching.** LeetCode uses normalized titles and edition markers. Codeforces pairs numbered slots in the same contest when their titles agree after version qualifiers are removed. Earlier editions rank before later ones. Global ranking reserves a place for each available platform when the requested result count permits it.
 
 ---
 
@@ -307,4 +283,4 @@ R_unified = { R_cf                 (Codeforces)
             { R_lc − 400           (LeetCode)
 ```
 
-The bridge filter then selects candidates in `[target − 300, target − 100]`.
+Ordinary practice matches favor `[target − 300, target − 100]`. A linked edition can fall outside that window.

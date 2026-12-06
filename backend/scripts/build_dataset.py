@@ -25,7 +25,8 @@ import httpx
 
 from app.config import settings
 from app.database import upsert_problems
-from app.models import Problem, LEETCODE_NATIVE_RATING
+from app.ml.series import edition
+from app.models import Problem
 from app.scraper.codeforces import fetch_codeforces
 from app.scraper.leetcode import fetch_leetcode
 
@@ -36,13 +37,24 @@ def sample_balanced_codeforces(problems: list[Problem], per_bucket: int,
     rng = random.Random(seed)
     buckets: dict[float, list[Problem]] = defaultdict(list)
     for p in problems:
-        if p.rating_unified is not None:
+        if p.rating_unified is not None and p.tags:
             buckets[p.rating_unified].append(p)
     out: list[Problem] = []
     for rating in sorted(buckets):
         group = buckets[rating]
         rng.shuffle(group)
         out.extend(group[:per_bucket])
+    # The limit is approximate. Complete any series touched by the sample so a
+    # rating bucket boundary cannot separate an easy version from its hard one.
+    selected = {p.id for p in out}
+    families = {marker[0] for p in out if (marker := edition(p))}
+    for problem in problems:
+        if problem.id in selected or problem.rating_unified is None or not problem.tags:
+            continue
+        marker = edition(problem)
+        if marker and marker[0] in families:
+            out.append(problem)
+            selected.add(problem.id)
     return out
 
 

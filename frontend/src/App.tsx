@@ -1,92 +1,64 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import Background from "./components/Background";
-import Header from "./components/Header";
+import { useEffect, useRef, useState } from "react";
+import { api, ApiError, type RecommendResponse, type StatsOut } from "./api";
 import Hero from "./components/Hero";
-import Results from "./components/Results";
 import Explore from "./components/Explore";
+import Results from "./components/Results";
 import HowItWorks from "./components/HowItWorks";
-import Stats from "./components/Stats";
-import Footer from "./components/Footer";
-import { ApiError, api, type RecommendResponse } from "./api";
 
 export default function App() {
+  const [stats, setStats] = useState<StatsOut | null>(null);
+  const [url, setUrl] = useState("");
   const [data, setData] = useState<RecommendResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [count, setCount] = useState<number | null>(null);
-  const resultsRef = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const results = useRef<HTMLElement>(null);
+  const request = useRef(0);
 
+  useEffect(() => { api.stats().then(setStats).catch(() => {}); }, []);
   useEffect(() => {
-    api.stats().then((s) => setCount(s.total)).catch(() => setCount(null));
-  }, []);
+    if (data) {
+      results.current?.focus({ preventScroll: true });
+      results.current?.scrollIntoView({ block: "start" });
+    }
+  }, [data]);
 
-  const run = useCallback(async (url: string) => {
-    setLoading(true);
-    setError(null);
+  async function find(value: string) {
+    const current = ++request.current;
+    setUrl(value);
+    setBusy(true);
+    setError("");
     setData(null);
     try {
-      const res = await api.recommend(url, 3);
-      setData(res);
-      setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+      const response = await api.recommend(value.trim());
+      if (current === request.current) setData(response);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        const detail = e.detail as { message?: string; suggestions?: { id: string; title: string; url: string }[] };
-        const sugg = detail?.suggestions;
-        if (sugg && sugg.length) {
-          setError(
-            "Problem not found in the bundled dataset. Try one of the examples above, or browse the corpus below.",
-          );
-        } else {
-          setError(detail?.message || "Problem not found in the dataset.");
-        }
-      } else {
-        setError("Something went wrong while computing bridges. Please try again.");
-      }
+      if (current !== request.current) return;
+      setError(e instanceof ApiError && e.status === 400
+        ? "Enter a Codeforces or LeetCode problem link."
+        : e instanceof ApiError && e.status === 404
+        ? "We couldn’t find that problem. Search the library below for another starting point."
+        : "The finder couldn’t reach the index. Try your link again.");
+      document.getElementById("problem-url")?.focus();
     } finally {
-      setLoading(false);
+      if (current === request.current) setBusy(false);
     }
-  }, []);
+  }
 
   return (
-    <div className="min-h-screen">
-      <Background />
-      <Header stats={count ? { total: count } : null} />
-
-      <main>
-        <Hero onSubmit={run} loading={loading} onExample={run} />
-
-        <div ref={resultsRef} />
-        {error && (
-          <div className="mx-auto max-w-5xl px-5">
-            <div className="animate-rise rounded-lg border border-danger/30 bg-danger/5 px-4 py-3 font-mono text-[12px] text-danger">
-              {error}
-            </div>
-          </div>
-        )}
-        {loading && <ResultsSkeleton />}
-        {data && !loading && <Results data={data} />}
-
-        <Stats />
-        <HowItWorks />
-        <Explore />
+    <>
+      <a href="#finder" className="skip">Skip to problem finder</a>
+      <header className="masthead"><div className="wrap mast-inner">
+        <a href="#finder" className="brand"><img src="/bridge.svg" alt="" />SpectralBridge</a>
+        <nav aria-label="Main navigation"><a href="#finder">Finder</a><a href="#library">Library</a><a href="#method">Method</a></nav>
+      </div></header>
+      <main className="wrap">
+        <Hero url={url} setUrl={setUrl} onFind={find} busy={busy} error={error} />
+        {busy && <div className="waiting" role="status">Finding related problems…</div>}
+        {data && <section className="matches" ref={results} tabIndex={-1} aria-labelledby="matches-title"><Results data={data} /></section>}
+        <Explore stats={stats} onFind={find} />
+        <HowItWorks stats={stats} />
       </main>
-
-      <Footer />
-    </div>
-  );
-}
-
-function ResultsSkeleton() {
-  return (
-    <section className="mx-auto max-w-5xl px-5 py-8">
-      <div className="mb-6 h-4 w-40 animate-pulse rounded bg-canvas-inset" />
-      <div className="panel-raised h-28 animate-pulse" />
-      <div className="mb-4 mt-12 h-4 w-48 animate-pulse rounded bg-canvas-inset" />
-      <div className="grid gap-4 md:grid-cols-3">
-        {[0, 1, 2].map((i) => (
-          <div key={i} className="panel h-56 animate-pulse" />
-        ))}
-      </div>
-    </section>
+      <footer className="wrap end"><a href="#finder" className="brand"><img src="/bridge.svg" alt="" />SpectralBridge</a><a href="#finder">Back to finder ↑</a></footer>
+    </>
   );
 }
